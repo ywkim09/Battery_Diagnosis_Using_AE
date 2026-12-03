@@ -1572,7 +1572,7 @@ def image_colorbar_and_title(fig, spec_ax, mesh, label, title):
 
 
 def image_plot_f_max(image_method):
-    return 1000 if image_method in STFT_METHODS else 2000
+    return 1000
 
 
 def draw_full_image_panel(fig, spec_ax, full_image, window_s, image_method, x_lim=None, input_name="Model input",

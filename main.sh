@@ -5,7 +5,7 @@
 #SBATCH --mem=48G
 #SBATCH -t 04:00:00         # chirp N=500 took ~1 h; N=1000 transforms twice the samples
 #SBATCH -J ae_exp
-#SBATCH --array=0-7        # one array task per entry of EXPERIMENTS below
+#SBATCH --array=0-9        # one array task per entry of EXPERIMENTS below
 #SBATCH -o logs/slurm-%A_%a.out
 #SBATCH -e logs/slurm-%A_%a.err
 
@@ -72,6 +72,8 @@ SNR_GATE=4.5    # training Normal SNR stays below this, training Gassing / Crack
 CLASSES=(normal gassing cracking 220khz emi)
 NEW_1103="Data/261103"
 NEW_1117="Data/261117"
+NEW_1124_1103="Data/261124_subset (261103)"
+NEW_1124_1117="Data/261124_subset_(261117)"
 # "name|dataset key|active-learning setting". Centralized Data/Training/active_learning samples are
 # merged by their Cluster_n folder into training, except for the excluded classes in each setting.
 # The two dataset keys are tested separately.
@@ -84,6 +86,8 @@ EXPERIMENTS=(
     "chirp 5 aic rnn pca50 N1000 active_220khz 1124-1117 sw|1117|220khz"
     "chirp 5 aic rnn pca50 N1000 all_training 261103|1103|all"
     "chirp 5 aic rnn pca50 N1000 all_training 261117|1117|all"
+    "chirp 5 aic rnn pca50 N1000 no_active_learning 1124-1103|1124-1103|no_active"
+    "chirp 5 aic rnn pca50 N1000 no_active_learning 1124-1117|1124-1117|no_active"
 )
 
 run_experiment() {
@@ -94,6 +98,8 @@ run_experiment() {
     case "$dataset" in
         1103) new_dir="$NEW_1103" ;;
         1117) new_dir="$NEW_1117" ;;
+        1124-1103) new_dir="$NEW_1124_1103" ;;
+        1124-1117) new_dir="$NEW_1124_1117" ;;
         *) echo "Unknown dataset key '$dataset' in experiment '$name'" >&2; return 1 ;;
     esac
     case "$setting" in
@@ -107,6 +113,11 @@ run_experiment() {
             options+=(--exclude-active-learning normal --exclude-active-learning gassing)
             ;;
         all)
+            ;;
+        no_active)
+            options+=(--exclude-active-learning normal
+                --exclude-active-learning gassing
+                --exclude-active-learning 220khz)
             ;;
         *) echo "Unknown active-learning setting '$setting' in experiment '$name'" >&2; return 1 ;;
     esac
