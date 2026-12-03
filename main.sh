@@ -5,7 +5,7 @@
 #SBATCH --mem=48G
 #SBATCH -t 04:00:00         # chirp N=500 took ~1 h; N=1000 transforms twice the samples
 #SBATCH -J ae_exp
-#SBATCH --array=0-1        # one array task per entry of EXPERIMENTS below
+#SBATCH --array=0-7        # one array task per entry of EXPERIMENTS below
 #SBATCH -o logs/slurm-%A_%a.out
 #SBATCH -e logs/slurm-%A_%a.err
 
@@ -13,8 +13,8 @@
 #   sbatch main.sh                 run every experiment in parallel (one array task each)
 #   sbatch --array=2 main.sh       run only experiment 2
 #   bash main.sh                   run every experiment one after another (no SLURM)
-# Each run writes to "result/<timestamp> <name>"; the unlabeled-data numbers are in
-# "<run>/dataset-new/summary.csv" (files per predicted class and where their power sits).
+# Each run writes to "result/<timestamp> <name>"; labeled test metrics are in accuracy.csv and the
+# unlabeled-data numbers are in "<run>/dataset-new/summary.csv".
 
 # Create the log directory if it does not exist.
 mkdir -p logs
@@ -38,7 +38,7 @@ echo "Conda environment: $CONDA_PREFIX"
 # 3. Run the experiments.
 echo "Job started on $(hostname) at $(date)"
 
-COMMON="--pulse-detection --unlabel 1000 --cnn_kernel 10 --cnn-patience 5"
+COMMON=(--pulse-detection --unlabel 1000 --cnn_kernel 10 --cnn-patience 5)
 SNR_GATE=4.5    # training Normal SNR stays below this, training Gassing / Cracking above it (see log)
 
 # "name|arguments"; the name becomes the result folder suffix.
@@ -69,34 +69,52 @@ SNR_GATE=4.5    # training Normal SNR stays below this, training Gassing / Crack
 # Earlier 3-class runs (Data/261103_subset, Data/261117_subset), without --image-pca:
 # result/2026-11-20_19-30-11 chirp 3 aic rnn pcheck99 pca50 N{500,1000} {1103,1117} (CNN 0.97-0.98).
 # --image-pca 50 lowered the CNN (0.95-0.97): result/2026-11-20_19-3* ... imgpca50 ..., so it is left out.
-CLASSES="normal gassing cracking 220khz emi"
-PULSE_OPTS="--aic --rnn --pulse-ratio-quantile 0.99 --classes $CLASSES --aic-onset-window 1500"
-NEW_1103="Data/261124_subset (261103)"
-NEW_1117="Data/261124_subset_(261117)"
-SW="--sample-weight balanced"
-# "name|dataset key|arguments"; the dataset key picks the --unlabeled-dir (its path contains spaces and
-# parentheses, so it is passed separately as one quoted argument).
+CLASSES=(normal gassing cracking 220khz emi)
+NEW_1103="Data/261103"
+NEW_1117="Data/261117"
+# "name|dataset key|active-learning setting". Centralized Data/Training/active_learning samples are
+# merged by their Cluster_n folder into training, except for the excluded classes in each setting.
+# The two dataset keys are tested separately.
 EXPERIMENTS=(
-    # "chirp 5 aic rnn pcheck99 pca50 N1000 1124-1103 specaug|1103|--method chirp $PULSE_OPTS --pca 50 --N 1000 --spec-augment"
-    # "chirp 5 aic rnn pcheck99 pca50 N1000 1124-1117 specaug|1117|--method chirp $PULSE_OPTS --pca 50 --N 1000 --spec-augment    "
-    # Same 4 runs with class-balanced weights (220kHz / EMI have far fewer training files):
-    # weight n / (5 * n_class) per sample in XGBoost and the CNN / RNN loss; TabPFN / TabICL are unchanged.
-    "chirp 5 aic rnn pcheck99 pca50 N1000 1124-1103 sw|1103|--method chirp $PULSE_OPTS --pca 50 --N 1000 $SW"
-    "chirp 5 aic rnn pcheck99 pca50 N1000 1124-1117 sw|1117|--method chirp $PULSE_OPTS --pca 50 --N 1000 $SW"
+    "chirp 5 aic rnn pca50 N1000 active_normal 1124-1103 sw|1103|normal"
+    "chirp 5 aic rnn pca50 N1000 active_normal 1124-1117 sw|1117|normal"
+    "chirp 5 aic rnn pca50 N1000 active_gassing 1124-1103 sw|1103|gassing"
+    "chirp 5 aic rnn pca50 N1000 active_gassing 1124-1117 sw|1117|gassing"
+    "chirp 5 aic rnn pca50 N1000 active_220khz 1124-1103 sw|1103|220khz"
+    "chirp 5 aic rnn pca50 N1000 active_220khz 1124-1117 sw|1117|220khz"
+    "chirp 5 aic rnn pca50 N1000 all_training 261103|1103|all"
+    "chirp 5 aic rnn pca50 N1000 all_training 261117|1117|all"
 )
 
 run_experiment() {
     local name="${1%%|*}" rest="${1#*|}"
-    local dataset="${rest%%|*}" options="${rest#*|}" new_dir
+    local dataset="${rest%%|*}" setting="${rest#*|}" new_dir
+    local options=(--method chirp --aic --rnn --classes "${CLASSES[@]}" --aic-onset-window 1500
+        --pca 50 --N 1000 --sample-weight balanced)
     case "$dataset" in
         1103) new_dir="$NEW_1103" ;;
         1117) new_dir="$NEW_1117" ;;
         *) echo "Unknown dataset key '$dataset' in experiment '$name'" >&2; return 1 ;;
     esac
+    case "$setting" in
+        normal)
+            options+=(--exclude-active-learning gassing --exclude-active-learning 220khz)
+            ;;
+        gassing)
+            options+=(--exclude-active-learning normal --exclude-active-learning 220khz)
+            ;;
+        220khz)
+            options+=(--exclude-active-learning normal --exclude-active-learning gassing)
+            ;;
+        all)
+            ;;
+        *) echo "Unknown active-learning setting '$setting' in experiment '$name'" >&2; return 1 ;;
+    esac
     echo "=== Experiment: $name"
-    echo "    $PYTHON main.py $COMMON $options --unlabeled-dir \"$new_dir\" --run-name \"$name\""
-    # shellcheck disable=SC2086  # options are deliberately split into separate arguments
-    "$PYTHON" main.py $COMMON $options --unlabeled-dir "$new_dir" --run-name "$name"
+    printf '    %q' "$PYTHON" main.py "${COMMON[@]}" "${options[@]}" \
+        --unlabeled-dir "$new_dir" --run-name "$name"
+    printf '\n'
+    "$PYTHON" main.py "${COMMON[@]}" "${options[@]}" --unlabeled-dir "$new_dir" --run-name "$name"
 }
 
 if [ -n "$SLURM_ARRAY_TASK_ID" ]; then
@@ -105,10 +123,10 @@ if [ -n "$SLURM_ARRAY_TASK_ID" ]; then
         echo "No experiment $SLURM_ARRAY_TASK_ID (only ${#EXPERIMENTS[@]} defined); nothing to run"
         exit 0
     fi
-    run_experiment "${EXPERIMENTS[$SLURM_ARRAY_TASK_ID]}"
+    run_experiment "${EXPERIMENTS[$SLURM_ARRAY_TASK_ID]}" || exit $?
 else
     for experiment in "${EXPERIMENTS[@]}"; do
-        run_experiment "$experiment"
+        run_experiment "$experiment" || exit $?
     done
 fi
 

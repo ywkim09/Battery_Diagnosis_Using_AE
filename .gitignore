@@ -2,10 +2,12 @@
 __pycache__/
 *.py[codz]
 *$py.class
-.vscode/    
+/.vscode/*
+!/.vscode/settings.json
 # C extensions
 *.so
 Data
+Old_data/
 Data copy/
 # Distribution / packaging
 .Python

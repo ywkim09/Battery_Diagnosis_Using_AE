@@ -88,6 +88,8 @@ parser.add_argument("--classes", "--class", "-class", dest="classes", nargs="+",
                     default=["normal", "gassing", "cracking"],
                     help="Training classes in label order, e.g. --classes normal gassing cracking "
                          "(also accepts \"['normal', 'gassing', 'cracking']\")")
+parser.add_argument("--exclude-active-learning", action="append", default=[],
+                    help="Exclude active-learning samples for a training class (may be repeated)")
 
 parser.add_argument("--mel-n-mels", type=int, default=40)
 parser.add_argument("--mel-n-fft", type=int, default=256)
@@ -258,6 +260,21 @@ if unknown_classes:
     parser.error(f"unknown class(es) {unknown_classes}; choose from {list(cluster_folders)}")
 if len(TRAIN_CLASSES) < 2:
     parser.error("--classes needs at least two classes")
+ACTIVE_LEARNING_ROOT = Path("Data/Training/active_learning")
+ACTIVE_LEARNING_FOLDERS = {
+    class_name: ACTIVE_LEARNING_ROOT / cluster_folders[class_name].name
+    for class_name in TRAIN_CLASSES
+}
+EXCLUDED_ACTIVE_LEARNING_CLASSES = set()
+for class_name in args.exclude_active_learning:
+    class_name = class_name.lower()
+    if class_name not in cluster_folders:
+        parser.error(f"unknown --exclude-active-learning class {class_name!r}; choose from {list(cluster_folders)}")
+    if class_name not in TRAIN_CLASSES:
+        parser.error(f"--exclude-active-learning class {class_name!r} is not in --classes")
+    if not ACTIVE_LEARNING_FOLDERS[class_name].is_dir():
+        parser.error(f"no active-learning folder exists for class {class_name!r}")
+    EXCLUDED_ACTIVE_LEARNING_CLASSES.add(class_name)
 # Labeled clusters not used for training; classified by the trained models afterwards
 # Only the --classes clusters are loaded (e.g. 3 classes: normal, gassing, cracking); the others are not used.
 # (Before 2026-11-17 the left-out clusters were loaded and classified as held-out clusters.)
@@ -504,17 +521,35 @@ def first_segment_after_threshold(dataframe, N, time_threshold, context):
 SAMPLE_INTERVAL_US = 0.1
 
 
-def load_clusters(folders, max_files=None, subfolders=None):
+def load_clusters(folders, max_files=None, subfolders=None, active_learning_folders=None,
+                  exclude_active_learning=None):
     """max_files: load a random subset (fixed seed) of at most this many CSV files per folder.
-    subfolders: keep only the files whose first subfolder name is in this list (case-insensitive)."""
+    subfolders: keep only the files whose first subfolder name is in this list (case-insensitive).
+    active_learning_folders: class -> centralized active-learning folder, merged into that class.
+    exclude_active_learning: classes whose centralized active-learning files are omitted."""
     clusters = {}
     for cluster, folder in folders.items():
-        csv_files = sorted(folder.rglob("*.csv"))
+        csv_files = [
+            (csv_file, csv_file.relative_to(folder))
+            for csv_file in sorted(folder.rglob("*.csv"))
+        ]
+        active_folder = (active_learning_folders or {}).get(cluster)
+        if active_folder is not None and active_folder.is_dir():
+            active_files = sorted(active_folder.rglob("*.csv"))
+            if cluster in (exclude_active_learning or set()):
+                log(f"  '{cluster}': excluding {len(active_files)} active-learning CSV files")
+            else:
+                csv_files.extend(
+                    (csv_file, Path("active_learning") / csv_file.relative_to(active_folder))
+                    for csv_file in active_files
+                )
+                log(f"  '{cluster}': including {len(active_files)} active-learning CSV files")
+        csv_files.sort(key=lambda entry: entry[1].as_posix())
         if subfolders is not None:
             wanted = {name.lower() for name in subfolders}
             n_all = len(csv_files)
-            csv_files = [f for f in csv_files
-                         if len(f.relative_to(folder).parts) > 1 and f.relative_to(folder).parts[0].lower() in wanted]
+            csv_files = [entry for entry in csv_files
+                         if len(entry[1].parts) > 1 and entry[1].parts[0].lower() in wanted]
             log(f"  '{cluster}': {len(csv_files)} of {n_all} CSV files in the subfolders {sorted(wanted)}")
         if max_files is not None and max_files < len(csv_files):
             rng = np.random.default_rng(42)
@@ -523,8 +558,8 @@ def load_clusters(folders, max_files=None, subfolders=None):
             csv_files = [csv_files[i] for i in sorted(chosen)]
         log(f"  Loading '{cluster}': {len(csv_files)} CSV files from {folder}")
         clusters[cluster] = {
-            csv_file.relative_to(folder).with_suffix("").as_posix(): read_csv_file(csv_file)
-            for csv_file in csv_files
+            relative_path.with_suffix("").as_posix(): read_csv_file(csv_file)
+            for csv_file, relative_path in csv_files
         }
         if clusters[cluster]:
             global SAMPLE_INTERVAL_US
@@ -559,7 +594,7 @@ def read_csv_file(csv_file):
 
 
 def process_data(cluster_data, N, time_threshold):
-    signal_data = {"normal": {}}
+    signal_data = {} if PULSE_DETECTION_BOOL else {"normal": {}}
 
     for cluster_name, file_data in cluster_data.items():
         signal_data[cluster_name] = {}
@@ -1536,6 +1571,10 @@ def image_colorbar_and_title(fig, spec_ax, mesh, label, title):
     cax.set_title(f"{title}  [{label}]", fontsize=12, pad=4)
 
 
+def image_plot_f_max(image_method):
+    return 1000 if image_method in STFT_METHODS else 2000
+
+
 def draw_full_image_panel(fig, spec_ax, full_image, window_s, image_method, x_lim=None, input_name="Model input",
                           noise_s=None):
     """Whole-recording image with the model input [window_s[0], window_s[1]] (seconds) boxed, and the
@@ -1547,14 +1586,15 @@ def draw_full_image_panel(fig, spec_ax, full_image, window_s, image_method, x_li
     image_colorbar_and_title(fig, spec_ax, mesh, "Magnitude" if linear else "Power (dB)",
                              f"{IMAGE_TITLES[image_method]} of the whole recording "
                              f"({(window_s[1] - window_s[0]) * 1e6:.1f} us boxed)")
-    f_top = min(2000, float(freqs.max()))
+    f_max = image_plot_f_max(image_method)
+    f_top = min(f_max, float(freqs.max()))
     spec_ax.add_patch(mpatches.Rectangle((window_s[0], 0), window_s[1] - window_s[0], f_top, fill=False,
                                          edgecolor="white", linewidth=1, linestyle="--", label=input_name))
     if noise_s is not None:
         spec_ax.add_patch(mpatches.Rectangle((noise_s[0], 0), noise_s[1] - noise_s[0], f_top, fill=False,
                                              edgecolor=NOISE_COLOR, linewidth=1, linestyle=":",
                                              label="Noise reference"))
-    spec_ax.set_ylim(0, 2000)
+    spec_ax.set_ylim(0, f_max)
     if x_lim is not None:
         spec_ax.set_xlim(x_lim)
     spec_ax.set_xlabel('Time (s)', fontsize=12)
@@ -1669,7 +1709,7 @@ def plot_spectra_by_predicted_class(freq_dict, magnitude_dict, keys_dict, result
                 if mesh is not None:
                     fig.colorbar(mesh, ax=axes[row].tolist(), location="right", pad=0.04, shrink=0.9,
                                  label=f"{stat_name} magnitude" if method in LINEAR_IMAGE_METHODS else f"{stat_name} power (dB)")
-            axes[0, 0].set_ylim([0, 2000])
+            axes[0, 0].set_ylim(0, image_plot_f_max(method))
             fig.suptitle(f"{m}: {IMAGE_TITLES[method]}s by predicted class ({cluster})")
             fig.savefig(os.path.join(out_dir, f"{m}_{method}_by_class.png"), dpi=150)
             plt.close(fig)
@@ -1773,7 +1813,7 @@ def plot_spectra(freq_dict, magnitude_dict, method):
                 shrink=0.9,
             )
 
-        axes[0, 0].set_ylim([0, 2000])
+        axes[0, 0].set_ylim(0, image_plot_f_max(method))
         fig.suptitle(f"{IMAGE_TITLES[method]}s")
         save_current_figure({"wavelet": "wavelet_scalograms.png", "mel": "mel_spectrograms.png",
                              "spectrogram": "spectrograms.png",
@@ -2127,9 +2167,9 @@ def save_figs(model, y_test, probs, sequences, filekeys, path_default, max_figs=
             fig.tight_layout()
         # Folder of the predicted class (the true class is in the figure title)
         path = os.path.join(path_default, model, class_folder(test_result[i]))
-        os.makedirs(path, exist_ok=True)
         file_name = f"{filekeys[i]}.png"
         save_path = os.path.join(path, file_name)
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
 
         # Save this figure explicitly, then close it.
         fig.savefig(save_path, dpi=300)
@@ -2890,7 +2930,7 @@ def draw_spectrum_panel(fig, spec_ax, frequency, spectrum, color, dt, spectrum_y
         mark_band_lines(spec_ax)
         image_colorbar_and_title(fig, spec_ax, mesh, "Magnitude" if linear else "Power (dB)",
                                  f"{IMAGE_TITLES[RNN_METHOD]} of detected pulse (RNN input)")
-        spec_ax.set_ylim(0, 2000)
+        spec_ax.set_ylim(0, image_plot_f_max(RNN_METHOD))
         spec_ax.set_xlabel('Time since onset (us)', fontsize=12)
         spec_ax.set_ylabel('Frequency (kHz)', fontsize=12)
     else:
@@ -2901,7 +2941,7 @@ def draw_spectrum_panel(fig, spec_ax, frequency, spectrum, color, dt, spectrum_y
         image_colorbar_and_title(fig, spec_ax, mesh,
                                  "Magnitude" if method in LINEAR_IMAGE_METHODS else "Power (dB)",
                                  f"{IMAGE_TITLES[method]} of classified window")
-        spec_ax.set_ylim(0, 2000)
+        spec_ax.set_ylim(0, image_plot_f_max(method))
         spec_ax.set_xlabel('Time since window start (us)', fontsize=12)
         spec_ax.set_ylabel('Frequency (kHz)', fontsize=12)
 
@@ -3218,16 +3258,21 @@ def main():
     # Training of model
     # -----------------------------------------------------------------------
     log("[1/11] Loading labeled clusters")
-    cluster_data = load_clusters({c: cluster_folders[c] for c in TRAIN_CLASSES})
+    cluster_data = load_clusters(
+        {c: cluster_folders[c] for c in TRAIN_CLASSES},
+        active_learning_folders=ACTIVE_LEARNING_FOLDERS,
+        exclude_active_learning=EXCLUDED_ACTIVE_LEARNING_CLASSES,
+    )
     log("[2/11] Splitting into noise / signal segments")
     signal_data = process_data(cluster_data, N, time_threshold)
     if NOISE_REFERENCE_INPUTS:
         drop_short_pretrigger(signal_data, cluster_data)
 
-    log("[3/11] Plotting normal signal figures")
-    plot_noise_moving_average(signal_data['normal'])
-    plot_noise_signals(signal_data['normal'])
-    plot_noise_mean_std(signal_data['normal'])
+    if signal_data.get('normal'):
+        log("[3/11] Plotting normal signal figures")
+        plot_noise_moving_average(signal_data['normal'])
+        plot_noise_signals(signal_data['normal'])
+        plot_noise_mean_std(signal_data['normal'])
 
     log(f"[4/11] Running {method} transform on labeled data")
     keys_dict, freq_dict, magnitude_dict = transform_all(signal_data, method, cluster_data)
