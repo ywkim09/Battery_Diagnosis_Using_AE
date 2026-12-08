@@ -11,10 +11,12 @@ best run (`result/2026-10-31_01-52-42 wavelet 3 min_max aic`, XGBoost):
 ## How to replicate
 
 ```bash
-sbatch main.sh                # all 10 experiments as a SLURM array (one task each, ~20–40 min per task)
-sbatch --array=9 main.sh      # only the recommended run (see table)
-bash main.sh                  # all experiments one after another, without SLURM
+bash main.sh                  # all experiments, run sequentially on this computer
+bash main.sh 9                # run only experiment 9 (indices are zero-based)
 ```
+
+`main.sh` prefers a project-local `.venv`, `bat_ae`, or `mini_env` environment if present; otherwise it
+uses the active Python environment. Set `PYTHON` to an interpreter path to choose a different environment.
 
 The recommended run is equivalent to:
 
