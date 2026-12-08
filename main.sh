@@ -1,35 +1,49 @@
-#!/bin/bash
-#SBATCH -A uppmax2026-1-226
-#SBATCH -p pelle            # The Pelle partition is the default, but this line can be omitted.
-#SBATCH -c 4                # Pelle recommends -c when specifying a core allocation.
-#SBATCH --mem=48G
-#SBATCH -t 04:00:00         # chirp N=500 took ~1 h; N=1000 transforms twice the samples
+#!/bin/bash -l
+
+# Job
+#SBATCH -A naiss2026-4-2317-gpu
+#SBATCH -p gpu
 #SBATCH -J ae_exp
-#SBATCH --array=0-9        # one array task per entry of EXPERIMENTS below
+#SBATCH --array=0            # the single experiment in EXPERIMENTS
+
+# Resources
+#SBATCH -n 1
+#SBATCH -c 4
+#SBATCH --gpus 1
+#SBATCH -t 03:00:00
+#SBATCH --mem=48G
+
+# Output paths; create logs/ before submitting the job.
 #SBATCH -o logs/slurm-%A_%a.out
 #SBATCH -e logs/slurm-%A_%a.err
 
 # Usage
-#   sbatch main.sh                 run every experiment in parallel (one array task each)
-#   sbatch --array=2 main.sh       run only experiment 2
-#   bash main.sh                   run every experiment one after another (no SLURM)
+#   mkdir -p logs && sbatch main.sh  run the configured experiment with SLURM
+#   bash main.sh                    run on a GH200 GPU node (not the login node)
 # Each run writes to "result/<timestamp> <name>"; labeled test metrics are in accuracy.csv and the
 # unlabeled-data numbers are in "<run>/dataset-new/summary.csv".
 
 # Create the log directory if it does not exist.
 mkdir -p logs
 
-# 1. Load the required module.
-module load Miniconda3/25.7.0-2
-source "$(conda info --base)/etc/profile.d/conda.sh"
-# 2. Activate the conda environment from the submission directory.
-cd "${SLURM_SUBMIT_DIR:-$(dirname "$(readlink -f "$0")")}"
-conda activate "$PWD/bat_ae" || exit 1
+# 1. Load the GH200 PyTorch module. Its Python cannot run on the EPYC login node.
+if ! module load GPU/PyTorch/2.9.1-CUDA-12.9.1-eb; then
+    echo "Failed to load GPU/PyTorch/2.9.1-CUDA-12.9.1-eb." >&2
+    exit 1
+fi
 
-# Use the activated environment's Python for the remaining commands.
-PYTHON="$CONDA_PREFIX/bin/python"
-echo "Conda environment: $CONDA_PREFIX"
+# 2. Run from the submission directory using the venv created from this module.
+cd "${SLURM_SUBMIT_DIR:-$(dirname "$(readlink -f "$0")")}"
+
+PYTHON="$PWD/bat_ae/bin/python"
+if [ ! -x "$PYTHON" ]; then
+    echo "Python environment not found at $PYTHON." >&2
+    echo "Create bat_ae on a GH200 GPU node with the PyTorch module before submitting." >&2
+    exit 1
+fi
+echo "Python: $PYTHON"
 "$PYTHON" -c 'import sys; print("Python:", sys.executable)'
+"$PYTHON" -c 'import torch; print("PyTorch:", torch.__version__, "CUDA available:", torch.cuda.is_available())'
 "$PYTHON" -c 'import matplotlib; print("matplotlib:", matplotlib.__version__)' || {
     echo "matplotlib is missing from $PYTHON. Install it in this environment before submitting." >&2
     exit 1
@@ -38,7 +52,7 @@ echo "Conda environment: $CONDA_PREFIX"
 # 3. Run the experiments.
 echo "Job started on $(hostname) at $(date)"
 
-COMMON=(--pulse-detection --unlabel 1000 --cnn_kernel 10 --cnn-patience 5)
+COMMON=(--pulse-detection --unlabel 1000 --cnn_kernel 10 --cnn-patience 5 --skip-new-data-pngs --time-threshold 0)
 SNR_GATE=4.5    # training Normal SNR stays below this, training Gassing / Cracking above it (see log)
 
 # "name|arguments"; the name becomes the result folder suffix.
@@ -62,32 +76,20 @@ SNR_GATE=4.5    # training Normal SNR stays below this, training Gassing / Crack
 # 2026-11-17: back to Data/261103_subset. Only the --classes clusters of Data/260928 are used for training,
 # and only the matching subfolders of NEW_DATA (e.g. Normal / Gassing / Cracking) are classified.
 # Figure folders are named after the predicted class (e.g. dataset-new/CNN/0_normal).
-# 2026-11-24: 5 classes from Data/Training: Cluster_0 (normal) ... Cluster_4 (EMI), label order below.
-# The class names match the subfolders of the new data case-insensitively (Normal / Gassing / Cracking /
-# 220kHz / EMI), which gives the dataset-new accuracy; other subfolders (261117_discussion) are skipped.
+# 2026-11-24: five available classes from Data/Training: Cluster_0 (normal) ... Cluster_4 (EMI).
+# The current run uses all five training classes; available active-learning samples are included.
 # New data: "Data/261124_subset (261103)" and "Data/261124_subset_(261117)" (rough labels).
 # Earlier 3-class runs (Data/261103_subset, Data/261117_subset), without --image-pca:
 # result/2026-11-20_19-30-11 chirp 3 aic rnn pcheck99 pca50 N{500,1000} {1103,1117} (CNN 0.97-0.98).
 # --image-pca 50 lowered the CNN (0.95-0.97): result/2026-11-20_19-3* ... imgpca50 ..., so it is left out.
 CLASSES=(normal gassing cracking 220khz emi)
 NEW_1103="Data/261103"
-NEW_1117="Data/261117"
+NEW_1117="Data/261117_subset"
 NEW_1124_1103="Data/261124_subset (261103)"
 NEW_1124_1117="Data/261124_subset_(261117)"
-# "name|dataset key|active-learning setting". Centralized Data/Training/active_learning samples are
-# merged by their Cluster_n folder into training, except for the excluded classes in each setting.
-# The two dataset keys are tested separately.
+# "name|dataset key|active-learning setting". The "all" setting includes available active-learning data.
 EXPERIMENTS=(
-    "chirp 5 aic rnn pca50 N1000 active_normal 1124-1103 sw|1103|normal"
-    "chirp 5 aic rnn pca50 N1000 active_normal 1124-1117 sw|1117|normal"
-    "chirp 5 aic rnn pca50 N1000 active_gassing 1124-1103 sw|1103|gassing"
-    "chirp 5 aic rnn pca50 N1000 active_gassing 1124-1117 sw|1117|gassing"
-    "chirp 5 aic rnn pca50 N1000 active_220khz 1124-1103 sw|1103|220khz"
-    "chirp 5 aic rnn pca50 N1000 active_220khz 1124-1117 sw|1117|220khz"
-    "chirp 5 aic rnn pca50 N1000 all_training 261103|1103|all"
-    "chirp 5 aic rnn pca50 N1000 all_training 261117|1117|all"
-    "chirp 5 aic rnn pca50 N1000 no_active_learning 1124-1103|1124-1103|no_active"
-    "chirp 5 aic rnn pca50 N1000 no_active_learning 1124-1117|1124-1117|no_active"
+    "chirp_5_aic_rnn_pca50_N1000_261117_sw_gpu_active_learning_no_dataset_new_pngs_time0|1117|all"
 )
 
 run_experiment() {

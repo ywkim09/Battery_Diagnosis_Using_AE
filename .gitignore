@@ -3,6 +3,7 @@ __pycache__/
 *.py[codz]
 *$py.class
 /.vscode/*
+discussion/
 !/.vscode/settings.json
 # C extensions
 *.so

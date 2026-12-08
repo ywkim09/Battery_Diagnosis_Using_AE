@@ -33,6 +33,7 @@ from scipy.signal import hilbert
 from matplotlib.colors import ListedColormap
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
 from sklearn.model_selection import train_test_split
+import xgboost as xgb
 from xgboost import XGBClassifier
 from sklearn.decomposition import PCA
 from sklearn.pipeline import make_pipeline
@@ -40,6 +41,13 @@ from sklearn.preprocessing import StandardScaler
 from scipy.stats import entropy
 import torch
 from torch import nn
+from show_selected_pngs import create_gallery
+
+TORCH_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+if TORCH_DEVICE.type == "cuda":
+    print(f"PyTorch device: {TORCH_DEVICE} ({torch.cuda.get_device_name(TORCH_DEVICE)})")
+else:
+    print("PyTorch device: cpu")
 
 print("Loading modules")
 parser = argparse.ArgumentParser(description="AE signal change detection")
@@ -138,6 +146,9 @@ parser.add_argument("--cnn-kernel", "--cnn_kernel", dest="cnn_kernel", type=int,
 parser.add_argument("--plot-full-image", action=argparse.BooleanOptionalAction, default=True,
                     help="dataset-test / dataset-new / held-out figures: draw the wavelet / mel / chirp image of "
                          "the whole recording with the model input boxed, instead of the input window only")
+parser.add_argument("--skip-new-data-pngs", action="store_true",
+                    help="Skip PNG plots under dataset-new; keep summaries and save only ambiguous CNN figures "
+                         "under the run directory")
 parser.add_argument("--rnn", action=argparse.BooleanOptionalAction, default=False,
                     help="Train a GRU on the --method image (wavelet / mel / spectrogram / chirp; wavelet for fft) "
                          "from the onset to the AIC pulse end")
@@ -265,6 +276,7 @@ ACTIVE_LEARNING_FOLDERS = {
     class_name: ACTIVE_LEARNING_ROOT / cluster_folders[class_name].name
     for class_name in TRAIN_CLASSES
 }
+ACTIVE_LEARNING_USED_FILES = {class_name: [] for class_name in TRAIN_CLASSES}
 EXCLUDED_ACTIVE_LEARNING_CLASSES = set()
 for class_name in args.exclude_active_learning:
     class_name = class_name.lower()
@@ -537,8 +549,13 @@ def load_clusters(folders, max_files=None, subfolders=None, active_learning_fold
         if active_folder is not None and active_folder.is_dir():
             active_files = sorted(active_folder.rglob("*.csv"))
             if cluster in (exclude_active_learning or set()):
+                ACTIVE_LEARNING_USED_FILES[cluster] = []
                 log(f"  '{cluster}': excluding {len(active_files)} active-learning CSV files")
             else:
+                ACTIVE_LEARNING_USED_FILES[cluster] = [
+                    (active_folder / csv_file.relative_to(active_folder)).as_posix()
+                    for csv_file in active_files
+                ]
                 csv_files.extend(
                     (csv_file, Path("active_learning") / csv_file.relative_to(active_folder))
                     for csv_file in active_files
@@ -591,6 +608,35 @@ def read_csv_file(csv_file):
         df = df.iloc[first:].reset_index(drop=True)
         df.attrs["leading_zeros"] = first
     return df
+
+
+def save_active_learning_manifest():
+    lines = [
+        "# Active-learning data used",
+        "",
+        f"Run: `{os.path.basename(FIGURE_DIR)}`",
+        "",
+    ]
+    for class_name in TRAIN_CLASSES:
+        label = display_name(class_name)
+        if class_name in EXCLUDED_ACTIVE_LEARNING_CLASSES:
+            lines.append(f"## {label}")
+            lines.extend(["", "Excluded by `--exclude-active-learning`.", ""])
+            continue
+        files = ACTIVE_LEARNING_USED_FILES[class_name]
+        lines.append(f"## {label} ({len(files)} CSV files)")
+        lines.append("")
+        if files:
+            lines.extend(f"- `{file_path}`" for file_path in files)
+        else:
+            lines.append("No active-learning CSV files were included.")
+        lines.append("")
+
+    os.makedirs(FIGURE_DIR, exist_ok=True)
+    manifest_path = os.path.join(FIGURE_DIR, "active_learning_data.md")
+    with open(manifest_path, "w", encoding="utf-8") as manifest:
+        manifest.write("\n".join(lines))
+    log(f"Saved active-learning manifest: {manifest_path}")
 
 
 def process_data(cluster_data, N, time_threshold):
@@ -1439,7 +1485,7 @@ def pulse_scalograms(signal_data, cluster_data, keys_dict, ratio_threshold=None)
     return pulse
 
 
-def save_pulse_bounds(pulse, cluster_data, out_dir, n_plots=8):
+def save_pulse_bounds(pulse, cluster_data, out_dir, n_plots=8, save_plots=True):
     """pulse_bounds.csv (onset / end / duration of every file) and, for the first n_plots files of each
     cluster, the waveform and normalized envelope with the detected onset and end."""
     os.makedirs(out_dir, exist_ok=True)
@@ -1453,7 +1499,7 @@ def save_pulse_bounds(pulse, cluster_data, out_dir, n_plots=8):
                          "end_us": time_arr[end - 1] * 1e6, "duration_us": (end - onset) * dt_us,
                          "pulse_ratio": pulse.get("ratio", {}).get(cluster, {}).get(k, np.nan),
                          "aic_end": significant})
-            if i >= n_plots:
+            if not save_plots or i >= n_plots:
                 continue
             amp_arr = cluster_data[cluster][k]["Amplitude (V)"].to_numpy()
             envelope = np.abs(hilbert(amp_arr))
@@ -2027,20 +2073,17 @@ def save_figs(model, y_test, probs, sequences, filekeys, path_default, max_figs=
     plt.rcParams['text.usetex'] = False
     record_accuracy("dataset-test", model, y_test, np.asarray(probs).argmax(axis=1))
 
-    log(f" Saving {min(max_figs, len(y_test))} {model} waveform figures")
-
     test_result = probs.argmax(axis=1)
+    incorrect_indices = np.flatnonzero(np.asarray(y_test) != test_result)[:max_figs]
+    log(f" Saving {len(incorrect_indices)} misclassified {model} waveform figures")
 
-    for i in range(min(max_figs, len(y_test))):
+    for i in incorrect_indices:
         if spectra is None and full_images is None:
             fig, ax = plt.subplots(figsize=(8, 4))
         else:
             fig, (ax, spec_ax) = plt.subplots(2, 1, figsize=(8, 8))
         
-        if y_test[i] == test_result[i]:
-            color = 'green'
-        else:
-            color = 'red'
+        color = 'red'
             
         label = f"True Class: {AR_CLASS_NAMES[y_test[i]]}, Predicted: {AR_CLASS_NAMES[test_result[i]]}"
         
@@ -2143,9 +2186,8 @@ def save_figs(model, y_test, probs, sequences, filekeys, path_default, max_figs=
                 ax.axvspan(*noise_s, color=NOISE_COLOR, alpha=0.2,
                            label=f"Noise reference ({args.pre_len} samples)")
 
-        # 0-300 us (start of the gassing / cracking recordings), widened to show the whole model input
-        # (an onset before t = 0, e.g. on a noise-only Normal file) and the noise reference
-        x_left, x_right = 0.0, 0.00005 * 6
+        # Show the full pre-trigger interval, plus the usual 0-300 us view.
+        x_left, x_right = min(0.0, float(time_values[0])), 0.00005 * 6
         if len(used_indices):
             x_left = min(x_left, time_values[int(used_indices[0])])
             x_right = max(x_right, time_values[int(used_indices[-1])])
@@ -2189,6 +2231,12 @@ def class_weights(y, n_classes):
 
 
 def train_xgboost(X_train, y_train, X_valid, y_valid, X_test, y_test, confirmed_classes):
+    xgb_has_cuda = TORCH_DEVICE.type == "cuda" and xgb.build_info().get("USE_CUDA", False)
+    xgb_device = "cuda" if xgb_has_cuda else "cpu"
+    if TORCH_DEVICE.type == "cuda" and not xgb_has_cuda:
+        log("XGBoost build has no CUDA support; using CPU.")
+    else:
+        log(f"XGBoost device: {xgb_device}")
     xgb_model = XGBClassifier(
     objective="multi:softprob",
     num_class=len(np.unique(y_train)),
@@ -2204,6 +2252,7 @@ def train_xgboost(X_train, y_train, X_valid, y_valid, X_test, y_test, confirmed_
     random_state=42,
     n_jobs=-1,
     tree_method="hist",
+    device=xgb_device,
     )
     weights = class_weights(y_train, len(AR_CLASS_NAMES))
     weight_kwargs = {} if weights is None else {
@@ -2231,13 +2280,17 @@ def train_xgboost(X_train, y_train, X_valid, y_valid, X_test, y_test, confirmed_
 
 def tabular_estimator(name):
     """TabPFN / TabICL classifier: in-context learners, so fit only stores the training set."""
+    tab_device = args.tab_device
+    if tab_device == "auto":
+        tab_device = "cuda" if TORCH_DEVICE.type == "cuda" else "cpu"
+    log(f"{name} device: {tab_device}")
     if name == "TabPFN":
         from tabpfn import TabPFNClassifier
         # ignore_pretraining_limits: allows > 1000 samples on CPU and > 500 features
-        return TabPFNClassifier(device=args.tab_device, ignore_pretraining_limits=True, random_state=42)
+        return TabPFNClassifier(device=tab_device, ignore_pretraining_limits=True, random_state=42)
     if name == "TabICL":
         from tabicl import TabICLClassifier
-        return TabICLClassifier(device=None if args.tab_device == "auto" else args.tab_device, random_state=42)
+        return TabICLClassifier(device=tab_device, random_state=42)
     raise ValueError(f"unknown tabular model {name}")
 
 
@@ -2565,11 +2618,13 @@ class SpectrogramCNN:
         X = np.asarray(X, dtype=np.float32).reshape(-1, int(np.prod(self.image_shape)))
         X = reconstruct_pca(getattr(self, "image_pca_", None), X)   # --image-pca
         X = X.reshape(-1, 1, *self.image_shape)
-        return torch.from_numpy((X - self.mean_) / self.std_)
+        return torch.from_numpy((X - self.mean_) / self.std_).to(self.device_)
 
     def fit(self, X_train, y_train, X_valid, y_valid, checkpoint_path=None):
         """checkpoint_path: also save the best (lowest valid loss) weights to this file and
         reload them from it when training stops."""
+        self.device_ = TORCH_DEVICE
+        log(f"CNN device: {self.device_}")
         torch.manual_seed(self.seed)
         generator = torch.Generator().manual_seed(self.seed)
         aug_generator = torch.Generator().manual_seed(self.seed + 1)   # --spec-augment masks
@@ -2585,13 +2640,19 @@ class SpectrogramCNN:
             # Inputs are already scaled (e.g. per-sample min-max to [0, 1])
             self.mean_, self.std_ = 0.0, 1.0
 
-        X_tr, y_tr = self._to_tensor(X_train), torch.as_tensor(y_train, dtype=torch.long)
-        X_va, y_va = self._to_tensor(X_valid), torch.as_tensor(y_valid, dtype=torch.long)
+        X_tr = self._to_tensor(X_train)
+        y_tr = torch.as_tensor(y_train, dtype=torch.long, device=self.device_)
+        X_va = self._to_tensor(X_valid)
+        y_va = torch.as_tensor(y_valid, dtype=torch.long, device=self.device_)
 
-        self.model_ = SpectrogramNet(self.n_classes, ndim=len(self.image_shape), kernel_size=self.kernel_size)
+        self.model_ = SpectrogramNet(
+            self.n_classes, ndim=len(self.image_shape), kernel_size=self.kernel_size
+        ).to(self.device_)
         optimizer = torch.optim.Adam(self.model_.parameters(), lr=self.lr, weight_decay=1e-4)
         weights = class_weights(y_train, self.n_classes)
-        loss_fn = nn.CrossEntropyLoss(weight=None if weights is None else torch.as_tensor(weights, dtype=torch.float32))
+        loss_fn = nn.CrossEntropyLoss(
+            weight=None if weights is None else torch.as_tensor(weights, dtype=torch.float32, device=self.device_)
+        )
 
         best_loss, best_state, best_epoch = np.inf, None, 0
         self.history_ = {"epoch": [], "train_loss": [], "valid_loss": [], "valid_acc": []}
@@ -2600,6 +2661,7 @@ class SpectrogramCNN:
             train_loss = 0.0
             for batch in torch.randperm(len(X_tr), generator=generator).split(self.batch_size):
                 optimizer.zero_grad()
+                batch = batch.to(self.device_)
                 inputs = X_tr[batch]
                 if args.spec_augment and inputs.dim() == 4:   # (B, 1, F, T) time-frequency images only
                     inputs = spec_augment(inputs, aug_generator, freq_dim=2, time_dim=3)
@@ -2643,7 +2705,7 @@ class SpectrogramCNN:
         self.model_.eval()
         with torch.no_grad():
             probs = [torch.softmax(self.model_(batch), dim=1) for batch in X.split(256)]
-        return torch.cat(probs).numpy()
+        return torch.cat(probs).cpu().numpy()
 
     def predict(self, X):
         return self.predict_proba(X).argmax(axis=1)
@@ -2694,11 +2756,15 @@ class PulseGRU(nn.Module):
         self.classifier = nn.Sequential(nn.Dropout(dropout), nn.Linear(4 * hidden, n_classes))
 
     def forward(self, x, lengths):
-        packed = nn.utils.rnn.pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
+        packed = nn.utils.rnn.pack_padded_sequence(
+            x, lengths.cpu(), batch_first=True, enforce_sorted=False
+        )
         out, _ = self.gru(packed)
         out, _ = nn.utils.rnn.pad_packed_sequence(out, batch_first=True, total_length=x.shape[1])
-        mask = (torch.arange(x.shape[1])[None, :] < lengths[:, None]).unsqueeze(-1)
-        mean = (out * mask).sum(dim=1) / lengths[:, None].float()
+        lengths_on_device = lengths.to(out.device)
+        mask = (torch.arange(x.shape[1], device=out.device)[None, :]
+                < lengths_on_device[:, None]).unsqueeze(-1)
+        mean = (out * mask).sum(dim=1) / lengths_on_device[:, None].to(out.dtype)
         maximum = out.masked_fill(~mask, float("-inf")).max(dim=1).values
         return self.classifier(torch.cat([mean, maximum], dim=1))
 
@@ -2736,7 +2802,7 @@ class PulseRNN:
                 z = (z - z.min()) / z_range if z_range > 0 else np.zeros_like(z)
             else:
                 z = (z - self.mean_) / self.std_
-            seqs.append(torch.from_numpy(z.astype(np.float32)))
+            seqs.append(torch.from_numpy(z.astype(np.float32)).to(self.device_))
         return seqs
 
     def _logits(self, seqs, batch_size=256):
@@ -2747,10 +2813,12 @@ class PulseRNN:
 
     @staticmethod
     def _pad(seqs):
-        lengths = torch.as_tensor([len(seq) for seq in seqs])
+        lengths = torch.as_tensor([len(seq) for seq in seqs], device="cpu")
         return nn.utils.rnn.pad_sequence(seqs, batch_first=True), lengths
 
     def fit(self, X_train, y_train, X_valid, y_valid, checkpoint_path=None):
+        self.device_ = TORCH_DEVICE
+        log(f"RNN device: {self.device_}")
         torch.manual_seed(self.seed)
         generator = torch.Generator().manual_seed(self.seed)
         aug_generator = torch.Generator().manual_seed(self.seed + 1)   # --spec-augment masks
@@ -2762,13 +2830,19 @@ class PulseRNN:
             stacked = np.concatenate([reconstruct_pca(self.frame_pca_, self._db(x)) for x in X_train])
             self.mean_ = stacked.mean(axis=0)
             self.std_ = stacked.std(axis=0) + 1e-6
-        seq_tr, y_tr = self._prepare(X_train), torch.as_tensor(y_train, dtype=torch.long)
-        seq_va, y_va = self._prepare(X_valid), torch.as_tensor(y_valid, dtype=torch.long)
+        seq_tr = self._prepare(X_train)
+        y_tr = torch.as_tensor(y_train, dtype=torch.long, device=self.device_)
+        seq_va = self._prepare(X_valid)
+        y_va = torch.as_tensor(y_valid, dtype=torch.long, device=self.device_)
 
-        self.model_ = PulseGRU(seq_tr[0].shape[1], self.n_classes, hidden=self.hidden, layers=self.layers)
+        self.model_ = PulseGRU(
+            seq_tr[0].shape[1], self.n_classes, hidden=self.hidden, layers=self.layers
+        ).to(self.device_)
         optimizer = torch.optim.Adam(self.model_.parameters(), lr=self.lr, weight_decay=1e-4)
         weights = class_weights(y_train, self.n_classes)
-        loss_fn = nn.CrossEntropyLoss(weight=None if weights is None else torch.as_tensor(weights, dtype=torch.float32))
+        loss_fn = nn.CrossEntropyLoss(
+            weight=None if weights is None else torch.as_tensor(weights, dtype=torch.float32, device=self.device_)
+        )
 
         best_loss, best_state, best_epoch = np.inf, None, 0
         self.history_ = {"epoch": [], "train_loss": [], "valid_loss": [], "valid_acc": []}
@@ -2780,7 +2854,8 @@ class PulseRNN:
                 padded, lengths = self._pad([seq_tr[i] for i in batch])   # (B, T, F)
                 if args.spec_augment:
                     padded = spec_augment(padded, aug_generator, freq_dim=2, time_dim=1, lengths=lengths)
-                loss = loss_fn(self.model_(padded, lengths), y_tr[batch])
+                batch_device = batch.to(self.device_)
+                loss = loss_fn(self.model_(padded, lengths), y_tr[batch_device])
                 loss.backward()
                 nn.utils.clip_grad_norm_(self.model_.parameters(), 1.0)
                 optimizer.step()
@@ -2812,7 +2887,7 @@ class PulseRNN:
         return self
 
     def predict_proba(self, X):
-        return torch.softmax(self._logits(self._prepare(X)), dim=1).numpy()
+        return torch.softmax(self._logits(self._prepare(X)), dim=1).cpu().numpy()
 
     def predict(self, X):
         return self.predict_proba(X).argmax(axis=1)
@@ -3263,6 +3338,7 @@ def main():
         active_learning_folders=ACTIVE_LEARNING_FOLDERS,
         exclude_active_learning=EXCLUDED_ACTIVE_LEARNING_CLASSES,
     )
+    save_active_learning_manifest()
     log("[2/11] Splitting into noise / signal segments")
     signal_data = process_data(cluster_data, N, time_threshold)
     if NOISE_REFERENCE_INPUTS:
@@ -3494,6 +3570,19 @@ def main():
     pickle.dump(models, open(path_model, 'wb'))
     save_accuracy_tables()  # dataset-test now; rewritten with dataset-new at the end
 
+    test_cnn_dir = os.path.join(path_test, "CNN")
+    if any(Path(test_cnn_dir).rglob("*.png")):
+        create_gallery(
+            test_cnn_dir,
+            selected_names=None,
+            output_path=os.path.join(path_test, "index.html"),
+            title="Dataset-test CNN misclassifications",
+            dataset_test=True,
+            dataset_test_model="CNN",
+            csv_filename="dataset_test_labels.csv",
+        )
+    else:
+        log("No dataset-test CNN PNGs to include in an HTML gallery")
 
     # Labeled clusters that were not training classes
     if not HELD_OUT_CLASSES:
@@ -3554,7 +3643,12 @@ def main():
         model_inputs["CNN"] = cnn_images(feature_dict, method, in_db=args.contrast)
     if "RNN" in models:
         pulse = pulse_scalograms(signal_data, cluster_data, keys_dict, pulse_threshold)
-        save_pulse_bounds(pulse, cluster_data, os.path.join(FIGURE_DIR, 'dataset-new', 'pulse_bounds'))
+        save_pulse_bounds(
+            pulse,
+            cluster_data,
+            os.path.join(FIGURE_DIR, 'dataset-new', 'pulse_bounds'),
+            save_plots=not args.skip_new_data_pngs,
+        )
         model_inputs["RNN"] = pulse["model"]
 
     log("[Unlabeled 3/4] Classifying segments")
@@ -3572,33 +3666,69 @@ def main():
     save_prediction_summary(result_dict, keys_dict['test'], test_segments, test_snr, path_drift)
     record_unlabeled_accuracy(result_dict, keys_dict['test'])
     save_accuracy_tables()
-    log(f"  Plotting {method} spectra by predicted class")
-    plot_spectra_by_predicted_class(freq_dict, magnitude_dict, keys_dict, result_dict, 'test',
-                                    method, os.path.join(path_drift, 'class_spectra'),
-                                    class_names=OUTPUT_CLASS_NAMES)
+    if args.skip_new_data_pngs:
+        log("  Skipping dataset-new class-spectrum PNGs")
+    else:
+        log(f"  Plotting {method} spectra by predicted class")
+        plot_spectra_by_predicted_class(freq_dict, magnitude_dict, keys_dict, result_dict, 'test',
+                                        method, os.path.join(path_drift, 'class_spectra'),
+                                        class_names=OUTPUT_CLASS_NAMES)
 
     test_keys = keys_dict['test']
+    entropy_m_k_dict = {
+        m: {k.split('/')[-1]: entropy_dict[m][k] for k in test_keys}
+        for m in models
+    }
+    top_20_names_by_model = {
+        m: sorted(entropy_m_k_dict[m], key=entropy_m_k_dict[m].get, reverse=True)[:20]
+        for m in models
+    }
+    cnn_top_names = top_20_names_by_model.get("CNN", [])
+    cnn_top_name_set = set(cnn_top_names)
+    cnn_top_test_keys = [k for k in test_keys if k.split('/')[-1] in cnn_top_name_set]
+
     # Shared FFT y-axis: max over every unlabeled spectrum in use
     spectrum_ymax = float(np.nanmax(magnitude_dict['test'][:, 0]))
     if method == 'fft':
         log(f"  FFT spectrum y-axis: [0, {spectrum_ymax:.4g}] V (max over {len(test_keys)} unlabeled files)")
+    image_keys = cnn_top_test_keys if args.skip_new_data_pngs else test_keys
     if args.plot_full_image and (method in IMAGE_METHODS or "RNN" in models):
-        log(f"  Whole-recording images of {len(test_keys)} unlabeled files")
-    unlabeled_images = full_image_dict({k: cluster_data["test"][k] for k in test_keys}, "RNN" in models)
-    log(f"[Unlabeled 4/4] Saving classification plots for {len(test_keys)} files")
-    entropy_m_k_dict = {m: {} for m in models}
+        log(f"  Whole-recording images for {len(image_keys)} unlabeled files")
+    unlabeled_images = full_image_dict(
+        {k: cluster_data["test"][k] for k in image_keys},
+        "RNN" in models and not args.skip_new_data_pngs,
+    )
+    if args.skip_new_data_pngs:
+        log(f"[Unlabeled 4/4] Saving {len(cnn_top_test_keys)} ambiguous CNN plots outside dataset-new")
+    else:
+        log(f"[Unlabeled 4/4] Saving classification plots for {len(test_keys)} files")
+    cnn_image_root = (
+        os.path.join(FIGURE_DIR, "ambiguous_CNN_images")
+        if args.skip_new_data_pngs else path_drift
+    )
     for idx, k in enumerate(test_keys, 1):
-        if idx % 50 == 0 or idx == len(test_keys):
+        if not args.skip_new_data_pngs and (idx % 50 == 0 or idx == len(test_keys)):
             log(f"  {idx}/{len(test_keys)} files plotted")
         for m in models:         
-            entropy_m_k_dict[m][k.split('/')[-1]] = entropy_dict[m][k]
-            plot_classification_regions(k, m, result_dict[m][k], entropy_dict[m][k], cluster_data["test"][k], path_drift, N, save=True,
+            if args.skip_new_data_pngs and (
+                m != "CNN" or k.split('/')[-1] not in cnn_top_name_set
+            ):
+                continue
+            plot_root = cnn_image_root if args.skip_new_data_pngs else path_drift
+            plot_classification_regions(k, m, result_dict[m][k], entropy_dict[m][k],
+                                        cluster_data["test"][k], plot_root, N, save=True,
                                         spectrum_ymax=spectrum_ymax,
                                         **region_spectrum_kwargs(m, 'test', k, idx - 1, freq_dict,
                                                                  magnitude_dict, pulse, unlabeled_images))
     for m in models:         
-        top_10_keys = sorted(entropy_m_k_dict[m], key=entropy_m_k_dict[m].get, reverse=True)[:20]
-        print(m,':', top_10_keys)
+        top_20_names = top_20_names_by_model[m]
+        print(m,':', top_20_names)
+        if m == "CNN":
+            create_gallery(
+                os.path.join(cnn_image_root, "CNN"),
+                top_20_names,
+                os.path.join(FIGURE_DIR, "ambiguous_CNN.html"),
+            )
 
 if __name__ == "__main__":
     main()
